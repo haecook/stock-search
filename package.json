@@ -1,0 +1,14 @@
+{
+  "name": "stock-search",
+  "version": "1.0.0",
+  "description": "Real-time stock information search",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "yahoo-finance2": "^3.13.2"
+  }
+}
