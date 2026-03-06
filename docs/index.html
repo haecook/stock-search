@@ -587,22 +587,22 @@ let autoRefresh = true;
 let currentSymbol = null;
 const REFRESH_INTERVAL = 30000;
 
-// ── CORS Proxy ──
-const PROXIES = [
-  url => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
-  url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-];
-let proxyIndex = 0;
-
+// ── Yahoo Finance fetch (direct + proxy fallback) ──
 async function yf(url) {
-  for (let i = 0; i < PROXIES.length; i++) {
-    const idx = (proxyIndex + i) % PROXIES.length;
+  // Try direct first
+  try {
+    const res = await fetch(url);
+    if (res.ok) return await res.json();
+  } catch (e) { /* CORS blocked, try proxy */ }
+  // Proxy fallbacks
+  const proxies = [
+    u => `https://corsproxy.io/?url=${encodeURIComponent(u)}`,
+    u => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`,
+  ];
+  for (const proxy of proxies) {
     try {
-      const res = await fetch(PROXIES[idx](url));
-      if (res.ok) {
-        proxyIndex = idx;
-        return await res.json();
-      }
+      const res = await fetch(proxy(url));
+      if (res.ok) return await res.json();
     } catch (e) { /* try next */ }
   }
   throw new Error('데이터를 가져올 수 없습니다');
@@ -722,7 +722,7 @@ async function fetchSearch(q) {
     let query = q.trim();
     if (containsKorean(query)) query = translateQuery(query);
 
-    const data = await yf(`https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=10&newsCount=0`);
+    const data = await yf(`https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=10&newsCount=0`);
     const quotes = (data.quotes || []).filter(item => item.quoteType === 'EQUITY').slice(0, 10);
 
     autocompleteEl.innerHTML = '';
@@ -751,113 +751,38 @@ async function loadStock(symbol) {
   currentSymbol = symbol;
   contentEl.innerHTML = '<div class="loading"><div class="spinner"></div>데이터를 불러오는 중...</div>';
   try {
-    const [quoteData, summaryData] = await Promise.all([
-      yf(`https://query2.finance.yahoo.com/v7/finance/quote?symbols=${encodeURIComponent(symbol)}`),
-      yf(`https://query2.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(symbol)}?modules=summaryProfile,financialData,defaultKeyStatistics,earningsTrend,recommendationTrend`).catch(() => null),
-    ]);
+    // v8 chart API - works without auth
+    const chartData = await yf(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=5d`);
+    const meta = chartData?.chart?.result?.[0]?.meta;
+    if (!meta) throw new Error('종목을 찾을 수 없습니다');
 
-    const quote = quoteData?.quoteResponse?.result?.[0];
-    if (!quote) throw new Error('종목을 찾을 수 없습니다');
-
-    const summary = summaryData?.quoteSummary?.result?.[0] || {};
-    const financialData = summary.financialData || {};
-    const keyStats = summary.defaultKeyStatistics || {};
-    const profile = summary.summaryProfile || {};
-    const earningsTrend = summary.earningsTrend?.trend || [];
-    const recommendation = summary.recommendationTrend?.trend || [];
-
-    // Market state price
-    const marketState = quote.marketState;
-    let price = quote.regularMarketPrice;
-    let change, changePercent, priceLabel;
-
-    if ((marketState === 'PRE' || marketState === 'PREPRE') && quote.preMarketPrice) {
-      price = quote.preMarketPrice;
-      change = quote.preMarketChange;
-      changePercent = quote.preMarketChangePercent;
-      priceLabel = '프리마켓';
-    } else if ((marketState === 'POST' || marketState === 'POSTPOST') && quote.postMarketPrice) {
-      price = quote.postMarketPrice;
-      change = quote.postMarketChange;
-      changePercent = quote.postMarketChangePercent;
-      priceLabel = '애프터마켓';
-    } else {
-      change = quote.regularMarketChange;
-      changePercent = quote.regularMarketChangePercent;
-      priceLabel = '정규장';
-    }
-
-    const v = (obj, key) => obj?.[key]?.raw ?? obj?.[key] ?? null;
+    const price = meta.regularMarketPrice;
+    const previousClose = meta.chartPreviousClose || meta.previousClose;
+    const change = price - previousClose;
+    const changePercent = previousClose ? (change / previousClose) * 100 : 0;
 
     const d = {
-      symbol: quote.symbol,
-      name: quote.longName || quote.shortName,
-      exchange: quote.fullExchangeName,
-      currency: quote.currency,
-      sector: v(profile, 'sector') || profile.sector,
-      industry: v(profile, 'industry') || profile.industry,
+      symbol: meta.symbol,
+      name: meta.longName || meta.shortName || meta.symbol,
+      exchange: meta.fullExchangeName || meta.exchangeName,
+      currency: meta.currency,
 
-      price, regularMarketPrice: quote.regularMarketPrice,
-      previousClose: quote.regularMarketPreviousClose,
-      change, changePercent, marketState, priceLabel,
-      dayHigh: quote.regularMarketDayHigh,
-      dayLow: quote.regularMarketDayLow,
-      open: quote.regularMarketOpen,
-      volume: quote.regularMarketVolume,
-      avgVolume: quote.averageDailyVolume3Month,
-      marketCap: quote.marketCap,
-      fiftyTwoWeekHigh: quote.fiftyTwoWeekHigh,
-      fiftyTwoWeekLow: quote.fiftyTwoWeekLow,
+      price,
+      regularMarketPrice: meta.regularMarketPrice,
+      previousClose,
+      change,
+      changePercent,
+      priceLabel: '정규장',
+      dayHigh: meta.regularMarketDayHigh,
+      dayLow: meta.regularMarketDayLow,
+      open: meta.regularMarketOpen || null,
+      volume: meta.regularMarketVolume,
+      marketCap: null,
+      fiftyTwoWeekHigh: meta.fiftyTwoWeekHigh,
+      fiftyTwoWeekLow: meta.fiftyTwoWeekLow,
 
-      trailingPE: quote.trailingPE,
-      forwardPE: quote.forwardPE,
-      priceToBook: v(keyStats, 'priceToBook'),
-      enterpriseValue: v(keyStats, 'enterpriseValue'),
-      evToRevenue: v(keyStats, 'enterpriseToRevenue'),
-      evToEbitda: v(keyStats, 'enterpriseToEbitda'),
-      pegRatio: v(keyStats, 'pegRatio'),
-
-      profitMargin: v(financialData, 'profitMargins'),
-      operatingMargin: v(financialData, 'operatingMargins'),
-      grossMargin: v(financialData, 'grossMargins'),
-      returnOnEquity: v(financialData, 'returnOnEquity'),
-      returnOnAssets: v(financialData, 'returnOnAssets'),
-
-      currentRatio: v(financialData, 'currentRatio'),
-      debtToEquity: v(financialData, 'debtToEquity'),
-      totalDebt: v(financialData, 'totalDebt'),
-      totalCash: v(financialData, 'totalCash'),
-      freeCashflow: v(financialData, 'freeCashflow'),
-      operatingCashflow: v(financialData, 'operatingCashflow'),
-
-      revenueGrowth: v(financialData, 'revenueGrowth'),
-      earningsGrowth: v(financialData, 'earningsGrowth'),
-      earningsQuarterlyGrowth: v(keyStats, 'earningsQuarterlyGrowth'),
-
-      dividendYield: quote.dividendYield != null ? quote.dividendYield / 100 : (quote.trailingAnnualDividendYield || null),
-      dividendRate: quote.dividendRate,
-      payoutRatio: v(keyStats, 'payoutRatio'),
-
-      trailingEps: quote.trailingEps || quote.epsTrailingTwelveMonths,
-      forwardEps: quote.forwardEps || quote.epsForward,
-      bookValue: v(keyStats, 'bookValue'),
-
-      totalRevenue: v(financialData, 'totalRevenue'),
-      revenuePerShare: v(financialData, 'revenuePerShare'),
-
-      targetHighPrice: v(financialData, 'targetHighPrice'),
-      targetLowPrice: v(financialData, 'targetLowPrice'),
-      targetMeanPrice: v(financialData, 'targetMeanPrice'),
-      targetMedianPrice: v(financialData, 'targetMedianPrice'),
-      numberOfAnalystOpinions: v(financialData, 'numberOfAnalystOpinions'),
-      recommendationKey: v(financialData, 'recommendationKey') || financialData.recommendationKey,
-
-      earningsTrend: earningsTrend.map(t => ({ period: t.period, growth: v(t, 'growth') })),
-      recommendations: recommendation.map(r => ({
-        period: r.period,
-        strongBuy: r.strongBuy, buy: r.buy, hold: r.hold,
-        sell: r.sell, strongSell: r.strongSell,
-      })),
+      trailingPE: null,
+      forwardPE: null,
     };
 
     renderStock(d);
@@ -874,12 +799,10 @@ function scheduleRefresh() {
   }
 }
 
-// ── Row helper ──
 function R(label, value, cls = '') {
   return `<div class="row"><span class="lbl">${label}</span><span class="val ${cls}">${value}</span></div>`;
 }
 
-// ── Render ──
 function renderStock(d) {
   const dir = (d.change || 0) >= 0 ? 'up' : 'down';
   const arrow = dir === 'up' ? '&#9650;' : '&#9660;';
@@ -887,7 +810,7 @@ function renderStock(d) {
   const priceDec = isKRW ? 0 : 2;
   const now = new Date().toLocaleTimeString('ko-KR');
 
-  const hero = `
+  contentEl.innerHTML = `
     <div class="stock-hero">
       <div class="stock-hero-top">
         <div class="stock-identity">
@@ -896,12 +819,6 @@ function renderStock(d) {
             <span class="badge">${d.symbol}</span>
             <span class="sep">|</span>
             <span>${d.exchange || ''}</span>
-            ${d.sector ? `<span class="sep">|</span><span>${d.sector}</span>` : ''}
-            ${d.industry ? `<span class="sep">|</span><span>${d.industry}</span>` : ''}
-            ${d.priceLabel ? `<span class="sep">|</span><span class="badge" style="${
-              d.priceLabel === '정규장' ? 'background:rgba(34,197,94,0.15);color:var(--green)' :
-              'background:rgba(234,179,8,0.15);color:var(--yellow)'
-            }">${d.priceLabel}</span>` : ''}
           </div>
         </div>
         <div class="price-block">
@@ -910,10 +827,6 @@ function renderStock(d) {
             <span class="change-pill">${arrow} ${signStr(d.change)}${fmt(d.change, 2)}</span>
             <span>(${signStr(d.changePercent)}${fmt(d.changePercent, 2)}%)</span>
           </div>
-          ${d.priceLabel && d.priceLabel !== '정규장' ? `
-          <div style="font-size:12px;margin-top:4px;color:var(--yellow);">
-            ${d.priceLabel} &#8226; 정규장 종가: ${isKRW ? '' : (d.currency || '') + ' '}${fmt(d.regularMarketPrice, priceDec)}
-          </div>` : ''}
         </div>
       </div>
       <div class="update-bar">
@@ -930,9 +843,6 @@ function renderStock(d) {
         </div>
       </div>
     </div>
-  `;
-
-  const tabOverview = `
     <div class="cards-row">
       <div class="card">
         <div class="card-title">가격 정보</div>
@@ -941,128 +851,11 @@ function renderStock(d) {
         ${R('저가', fmt(d.dayLow, priceDec))}
         ${R('전일종가', fmt(d.previousClose, priceDec))}
         ${R('거래량', fmtBig(d.volume))}
-        ${R('평균 거래량 (3M)', fmtBig(d.avgVolume))}
         ${R('52주 최고', fmt(d.fiftyTwoWeekHigh, priceDec))}
         ${R('52주 최저', fmt(d.fiftyTwoWeekLow, priceDec))}
       </div>
-      <div class="card">
-        <div class="card-title">밸류에이션</div>
-        ${R('시가총액', fmtMoney(d.marketCap, d.currency))}
-        ${R('PER (TTM)', fmt(d.trailingPE))}
-        ${R('PER (Forward)', fmt(d.forwardPE))}
-        ${R('PBR', fmt(d.priceToBook))}
-        ${R('PEG', fmt(d.pegRatio))}
-        ${R('EV', fmtMoney(d.enterpriseValue, d.currency))}
-        ${R('EV/Revenue', fmt(d.evToRevenue))}
-        ${R('EV/EBITDA', fmt(d.evToEbitda))}
-      </div>
-      <div class="card">
-        <div class="card-title">EPS & 배당</div>
-        ${R('EPS (TTM)', fmt(d.trailingEps))}
-        ${R('EPS (Forward)', fmt(d.forwardEps))}
-        ${R('BPS', fmt(d.bookValue))}
-        ${R('배당수익률', d.dividendYield != null ? (d.dividendYield * 100).toFixed(2) + '%' : '-')}
-        ${R('배당금', fmt(d.dividendRate))}
-        ${R('배당성향', pct(d.payoutRatio))}
-      </div>
     </div>
   `;
-
-  const tabFinancials = `
-    <div class="cards-row">
-      <div class="card">
-        <div class="card-title">수익성</div>
-        ${R('매출총이익률', pct(d.grossMargin))}
-        ${R('영업이익률', pct(d.operatingMargin), valClass(d.operatingMargin))}
-        ${R('순이익률', pct(d.profitMargin), valClass(d.profitMargin))}
-        ${R('ROE', pct(d.returnOnEquity))}
-        ${R('ROA', pct(d.returnOnAssets))}
-        ${R('매출액', fmtMoney(d.totalRevenue, d.currency))}
-        ${R('주당매출', fmt(d.revenuePerShare))}
-      </div>
-      <div class="card">
-        <div class="card-title">재무 건전성</div>
-        ${R('유동비율', fmt(d.currentRatio))}
-        ${R('부채비율 (D/E)', fmt(d.debtToEquity))}
-        ${R('총 부채', fmtMoney(d.totalDebt, d.currency))}
-        ${R('총 현금', fmtMoney(d.totalCash, d.currency))}
-        ${R('영업현금흐름', fmtMoney(d.operatingCashflow, d.currency))}
-        ${R('잉여현금흐름', fmtMoney(d.freeCashflow, d.currency))}
-      </div>
-      <div class="card">
-        <div class="card-title">성장성</div>
-        ${R('매출 성장률', pct(d.revenueGrowth), valClass(d.revenueGrowth))}
-        ${R('이익 성장률', pct(d.earningsGrowth), valClass(d.earningsGrowth))}
-        ${R('분기 이익 성장률', pct(d.earningsQuarterlyGrowth), valClass(d.earningsQuarterlyGrowth))}
-      </div>
-    </div>
-  `;
-
-  const recCurrent = (d.recommendations || []).find(r => r.period === '0m');
-  const tabAnalyst = `
-    <div class="cards-row">
-      <div class="card">
-        <div class="card-title">애널리스트 목표가</div>
-        ${R('최고 목표가', fmt(d.targetHighPrice, 2))}
-        ${R('평균 목표가', fmt(d.targetMeanPrice, 2))}
-        ${R('중간 목표가', fmt(d.targetMedianPrice, 2))}
-        ${R('최저 목표가', fmt(d.targetLowPrice, 2))}
-        ${R('분석가 수', (d.numberOfAnalystOpinions || '-') + '명')}
-        ${R('투자의견', `<span style="text-transform:uppercase;color:${
-          d.recommendationKey === 'buy' || d.recommendationKey === 'strong_buy' ? '#ef4444' :
-          d.recommendationKey === 'sell' || d.recommendationKey === 'strong_sell' ? '#3b82f6' : 'var(--yellow)'
-        }">${d.recommendationKey || '-'}</span>`)}
-        ${d.targetMeanPrice && d.price ? R('현재가 대비', `${signStr(d.targetMeanPrice / d.price - 1)}${((d.targetMeanPrice / d.price - 1) * 100).toFixed(1)}%`, valClass(d.targetMeanPrice / d.price - 1)) : ''}
-      </div>
-
-      ${recCurrent ? `
-      <div class="card">
-        <div class="card-title">애널리스트 추천</div>
-        ${(() => {
-          const r = recCurrent;
-          const total = (r.strongBuy||0) + (r.buy||0) + (r.hold||0) + (r.sell||0) + (r.strongSell||0);
-          if (total === 0) return '<div style="color:var(--text-muted)">데이터 없음</div>';
-          return `
-            <div class="analyst-bar">
-              ${r.strongBuy ? `<div class="bar-sb" style="flex:${r.strongBuy}">${r.strongBuy}</div>` : ''}
-              ${r.buy ? `<div class="bar-b" style="flex:${r.buy}">${r.buy}</div>` : ''}
-              ${r.hold ? `<div class="bar-h" style="flex:${r.hold}">${r.hold}</div>` : ''}
-              ${r.sell ? `<div class="bar-s" style="flex:${r.sell}">${r.sell}</div>` : ''}
-              ${r.strongSell ? `<div class="bar-ss" style="flex:${r.strongSell}">${r.strongSell}</div>` : ''}
-            </div>
-            <div class="legend">
-              <span class="legend-item"><span class="legend-dot" style="background:#dc2626"></span> 적극매수 ${r.strongBuy||0}</span>
-              <span class="legend-item"><span class="legend-dot" style="background:#ef4444"></span> 매수 ${r.buy||0}</span>
-              <span class="legend-item"><span class="legend-dot" style="background:#eab308"></span> 보유 ${r.hold||0}</span>
-              <span class="legend-item"><span class="legend-dot" style="background:#60a5fa"></span> 매도 ${r.sell||0}</span>
-              <span class="legend-item"><span class="legend-dot" style="background:#3b82f6"></span> 적극매도 ${r.strongSell||0}</span>
-            </div>
-          `;
-        })()}
-      </div>` : ''}
-    </div>
-  `;
-
-  contentEl.innerHTML = `
-    ${hero}
-    <div class="tab-bar">
-      <button class="tab-btn active" data-tab="overview">개요</button>
-      <button class="tab-btn" data-tab="financials">재무제표</button>
-      <button class="tab-btn" data-tab="analyst">애널리스트</button>
-    </div>
-    <div class="tab-panel active" id="tab-overview">${tabOverview}</div>
-    <div class="tab-panel" id="tab-financials">${tabFinancials}</div>
-    <div class="tab-panel" id="tab-analyst">${tabAnalyst}</div>
-  `;
-
-  contentEl.querySelectorAll('.tab-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      contentEl.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      contentEl.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
-      btn.classList.add('active');
-      document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
-    });
-  });
 
   const toggle = document.getElementById('autoRefreshToggle');
   if (toggle) {
